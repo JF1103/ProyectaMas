@@ -1161,14 +1161,12 @@ function getNextMonthYear(month, year) {
 // getExpenseEffectiveAmount para fijos/variables, mismas tarjetas proyectadas
 // de loadCardTxnsForMonth y mismas cuotas activas).
 // Además calcula el ajuste REAL de presupuesto de cada gasto fijo/variable,
-// basado únicamente en movimientos que el usuario cargó explícitamente:
-//   - reduction (movimiento subtract/descuento) > 0 → se libera como sobrante,
-//     nunca más que el propio presupuesto bruto (reductionAdjustment += min(reduction, budgetGross)).
-//   - spentReal (suma de movimientos add) > budgetGross → excedente real, se descuenta
-//     (overspendAdjustment += spentReal - budgetGross).
-// Si un gasto no tiene movimientos (ni add ni subtract) o gastó menos que el
-// presupuesto sin marcar descuento, NO aporta nada al ajuste: el presupuesto
-// no consumido sin movimiento explícito no se suma solo por no haberse gastado.
+// pero SOLO para gastos que tienen al menos un movimiento cargado (add o
+// subtract/descuento). Para esos: adjustment = budgetGross - usedAmount,
+// donde usedAmount = spentReal + reduction (NO se suma reduction directo).
+// Si adjustment > 0 es sobrante (se suma); si adjustment < 0 es excedente
+// (se resta). Un gasto SIN ningún movimiento no aporta nada al ajuste: no se
+// suma su presupuesto completo solo por no haberse tocado.
 async function calculateMonthFinancialSummary(month, year) {
   const [incomes, fixed, variable, cards, allTxns, installments] = await Promise.all([
     dbSelect('incomes',    { month, year }),
@@ -1192,34 +1190,38 @@ async function calculateMonthFinancialSummary(month, year) {
   const totalExpenses     = totalFixed + totalVariables + totalCards + totalInstallments;
   const availableBalance  = totalIncomes - totalExpenses;
 
-  // Ajuste real por fila: SOLO descuentos/reducciones marcados explícitamente
-  // y excedentes reales sobre presupuesto. Se recorren TODOS los gastos fijos
-  // y variables del mes, sin importar nombre/categoría.
-  let reductionAdjustmentTotal = 0, overspendTotal = 0;
+  // Ajuste real por fila: SOLO gastos con al menos un movimiento (add o
+  // subtract). Se recorren TODOS los gastos fijos y variables del mes, sin
+  // importar nombre/categoría; los que no tienen movimientos quedan en 0.
+  let movementAdjustmentSurplus = 0, movementAdjustmentOverspend = 0;
   [...fixed.map(r => ({ r, s: fixedSummary[r.id] })), ...variable.map(r => ({ r, s: varSummary[r.id] }))]
     .forEach(({ r, s }) => {
       const budgetGross = getExpenseBudget(r);
       const spentReal    = s?.spentReal ?? 0;
       const reduction    = s?.reduction ?? 0;
+      const hasMovements = spentReal > 0 || reduction > 0;
+      if (!hasMovements) return;
 
-      if (reduction > 0) reductionAdjustmentTotal += Math.min(reduction, budgetGross);
-      if (spentReal > budgetGross) overspendTotal += (spentReal - budgetGross);
+      const usedAmount = spentReal + reduction;
+      const adjustment = budgetGross - usedAmount;
+      if (adjustment > 0) movementAdjustmentSurplus   += adjustment;
+      else if (adjustment < 0) movementAdjustmentOverspend += -adjustment;
     });
-  const netBudgetAdjustment = reductionAdjustmentTotal - overspendTotal;
+  const netBudgetAdjustment = movementAdjustmentSurplus - movementAdjustmentOverspend;
 
   return {
     month, year,
     totalIncomes, totalFixed, totalVariables, totalCards, totalInstallments,
     totalExpenses, availableBalance,
-    reductionAdjustmentTotal, overspendTotal, netBudgetAdjustment
+    movementAdjustmentSurplus, movementAdjustmentOverspend, netBudgetAdjustment
   };
 }
 
 // "Resto del mes pasado" = saldo disponible del Dashboard del mes anterior,
-// ajustado SOLO por movimientos reales: descuentos/reducciones marcados
-// explícitamente (se suman, tope al presupuesto bruto) y excedentes reales
-// sobre presupuesto (se restan). El presupuesto no consumido sin movimiento
-// explícito NO se suma.
+// ajustado SOLO por gastos fijos/variables que tuvieron movimientos reales
+// (add y/o subtract) cargados: adjustment = budgetGross - (spentReal + reduction).
+// Gastos sin ningún movimiento no aportan nada (no se suma su presupuesto
+// completo por no haberse tocado).
 // Si el resultado es negativo o cero, no hay nada para transferir (leftover = 0).
 async function calculateMonthLeftover(month, year) {
   const fin = await calculateMonthFinancialSummary(month, year);
@@ -1356,8 +1358,8 @@ async function openCloseMonthModal() {
       <div style="display:flex;justify-content:space-between;font-size:.85rem"><span style="color:var(--text-3)">Tarjetas</span><span class="mono">${fmtARS(summary.totalCards)}</span></div>
       <div style="display:flex;justify-content:space-between;font-size:.85rem"><span style="color:var(--text-3)">Cuotas</span><span class="mono">${fmtARS(summary.totalInstallments)}</span></div>
       <div style="display:flex;justify-content:space-between;font-size:.85rem;border-top:1px solid var(--border);padding-top:.5rem;margin-top:.25rem"><span style="color:var(--text-3)">Saldo disponible Dashboard</span><span class="mono">${fmtARS(summary.availableBalance)}</span></div>
-      <div style="display:flex;justify-content:space-between;font-size:.85rem"><span style="color:var(--text-3)">+ Descuentos/reducciones aplicadas</span><span class="mono" style="color:var(--success)">${fmtARS(summary.reductionAdjustmentTotal)}</span></div>
-      <div style="display:flex;justify-content:space-between;font-size:.85rem"><span style="color:var(--text-3)">− Excedentes sobre presupuesto</span><span class="mono" style="color:var(--danger)">${fmtARS(summary.overspendTotal)}</span></div>
+      <div style="display:flex;justify-content:space-between;font-size:.85rem"><span style="color:var(--text-3)">+ Ajustes por presupuestos con movimientos</span><span class="mono" style="color:var(--success)">${fmtARS(summary.movementAdjustmentSurplus)}</span></div>
+      <div style="display:flex;justify-content:space-between;font-size:.85rem"><span style="color:var(--text-3)">− Excedentes</span><span class="mono" style="color:var(--danger)">${fmtARS(summary.movementAdjustmentOverspend)}</span></div>
       <div style="display:flex;justify-content:space-between;font-size:.9rem;font-weight:700;border-top:1px solid var(--border);padding-top:.5rem;margin-top:.25rem">
         <span>Resto final a transferir</span><span class="mono" style="color:var(--success)">${fmtARS(summary.totalLeftover)}</span>
       </div>
