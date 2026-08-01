@@ -1156,32 +1156,48 @@ function getNextMonthYear(month, year) {
   return { month: m, year: y };
 }
 
-// Calcula el sobrante real de gastos fijos + variables de un mes:
-// sobranteGasto = max(0, netBudget - spentReal), sumado por fila.
+// Fuente única de verdad para el saldo disponible de un mes: reutiliza
+// exactamente la misma lógica que renderDashboard() (mismas queries, mismo
+// getExpenseEffectiveAmount/computeRealAmounts para fijos/variables, mismas
+// tarjetas proyectadas de loadCardTxnsForMonth y mismas cuotas activas).
+// Dashboard y cierre/arrastre de mes SIEMPRE deben leer de acá.
+async function calculateMonthFinancialSummary(month, year) {
+  const [incomes, fixed, variable, cards, allTxns, installments] = await Promise.all([
+    dbSelect('incomes',    { month, year }),
+    dbSelect('fixed_expenses', { month, year }),
+    dbSelect('variable_expenses', { month, year }),
+    dbSelect('credit_cards'),
+    loadCardTxnsForMonth(month, year),
+    dbSelect('independent_installments', { status: 'active' })
+  ]);
+
+  const [fixedReal, varReal] = await Promise.all([
+    computeRealAmounts(fixed),
+    computeRealAmounts(variable)
+  ]);
+
+  const totalIncomes      = incomes.reduce((s,r) => s + (+r.amount||0), 0);
+  const totalFixed        = fixed.reduce((s,r) => s + getExpenseEffectiveAmount(r, fixedReal[r.id]), 0);
+  const totalVariables    = variable.reduce((s,r) => s + getExpenseEffectiveAmount(r, varReal[r.id]), 0);
+  const totalCards        = allTxns.reduce((s,r) => s + txnARS(r), 0);
+  const totalInstallments = installments.reduce((s,r) => s + (+r.installment_amount||0), 0);
+  const totalExpenses     = totalFixed + totalVariables + totalCards + totalInstallments;
+  const availableBalance  = totalIncomes - totalExpenses;
+
+  return {
+    month, year,
+    totalIncomes, totalFixed, totalVariables, totalCards, totalInstallments,
+    totalExpenses, availableBalance
+  };
+}
+
+// "Resto del mes pasado" = saldo disponible real del mes (el mismo número que
+// muestra el Dashboard), nunca la suma aislada de sobrantes por presupuesto.
+// Si el saldo es negativo, no hay nada para transferir (leftover = 0).
 async function calculateMonthLeftover(month, year) {
-  const [fixed, variable] = await Promise.all([
-    dbSelect('fixed_expenses',    { month, year }),
-    dbSelect('variable_expenses', { month, year })
-  ]);
-  const [fixedSummary, varSummary] = await Promise.all([
-    computeExpenseMovementSummary(fixed),
-    computeExpenseMovementSummary(variable)
-  ]);
-
-  let totalBudgeted = 0, totalReal = 0, totalReduction = 0, totalLeftover = 0;
-  [...fixed.map(r => ({ r, s: fixedSummary[r.id] })), ...variable.map(r => ({ r, s: varSummary[r.id] }))]
-    .forEach(({ r, s }) => {
-      const budgetGross = getExpenseBudget(r);
-      const reduction   = s?.reduction ?? 0;
-      const spentReal   = s?.spentReal ?? 0;
-      const netBudget   = s?.netBudget ?? Math.max(0, budgetGross - reduction);
-      totalBudgeted  += budgetGross;
-      totalReal      += spentReal;
-      totalReduction += reduction;
-      totalLeftover  += Math.max(0, netBudget - spentReal);
-    });
-
-  return { month, year, totalBudgeted, totalReal, totalReduction, totalLeftover };
+  const fin = await calculateMonthFinancialSummary(month, year);
+  const totalLeftover = Math.max(0, fin.availableBalance);
+  return { ...fin, totalLeftover };
 }
 
 // Cierra un mes: calcula el sobrante y lo pasa como ingreso "Resto del mes pasado"
@@ -1307,11 +1323,14 @@ async function openCloseMonthModal() {
   openModal(`
     <h2 class="modal-title">Cerrar mes · ${mesLabel}</h2>
     <div style="display:flex;flex-direction:column;gap:.5rem;margin-bottom:1.25rem">
-      <div style="display:flex;justify-content:space-between;font-size:.85rem"><span style="color:var(--text-3)">Total presupuestado</span><span class="mono">${fmtARS(summary.totalBudgeted)}</span></div>
-      <div style="display:flex;justify-content:space-between;font-size:.85rem"><span style="color:var(--text-3)">Total real gastado</span><span class="mono">${fmtARS(summary.totalReal)}</span></div>
-      <div style="display:flex;justify-content:space-between;font-size:.85rem"><span style="color:var(--text-3)">Total descuentos</span><span class="mono">${fmtARS(summary.totalReduction)}</span></div>
+      <div style="display:flex;justify-content:space-between;font-size:.85rem"><span style="color:var(--text-3)">Ingresos</span><span class="mono">${fmtARS(summary.totalIncomes)}</span></div>
+      <div style="display:flex;justify-content:space-between;font-size:.85rem"><span style="color:var(--text-3)">Gastos fijos</span><span class="mono">${fmtARS(summary.totalFixed)}</span></div>
+      <div style="display:flex;justify-content:space-between;font-size:.85rem"><span style="color:var(--text-3)">Gastos variables</span><span class="mono">${fmtARS(summary.totalVariables)}</span></div>
+      <div style="display:flex;justify-content:space-between;font-size:.85rem"><span style="color:var(--text-3)">Tarjetas</span><span class="mono">${fmtARS(summary.totalCards)}</span></div>
+      <div style="display:flex;justify-content:space-between;font-size:.85rem"><span style="color:var(--text-3)">Cuotas</span><span class="mono">${fmtARS(summary.totalInstallments)}</span></div>
+      <div style="display:flex;justify-content:space-between;font-size:.85rem"><span style="color:var(--text-3)">Total gastos</span><span class="mono">${fmtARS(summary.totalExpenses)}</span></div>
       <div style="display:flex;justify-content:space-between;font-size:.9rem;font-weight:700;border-top:1px solid var(--border);padding-top:.5rem;margin-top:.25rem">
-        <span>Total sobrante a transferir</span><span class="mono" style="color:var(--success)">${fmtARS(summary.totalLeftover)}</span>
+        <span>Saldo disponible a transferir</span><span class="mono" style="color:var(--success)">${fmtARS(summary.totalLeftover)}</span>
       </div>
       <div style="display:flex;justify-content:space-between;font-size:.85rem"><span style="color:var(--text-3)">Mes destino del ingreso</span><span>${nextLabel}</span></div>
     </div>
