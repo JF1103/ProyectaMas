@@ -1156,6 +1156,12 @@ function getNextMonthYear(month, year) {
   return { month: m, year: y };
 }
 
+// Tolerancia de centavos para comparar montos guardados vs. recalculados.
+// Nunca comparar con igualdad exacta (rounding de punto flotante).
+function moneyDiffers(a, b) {
+  return Math.abs(Number(a || 0) - Number(b || 0)) > 0.01;
+}
+
 // Fuente única de verdad para el cierre/carryover de un mes: mismas queries y
 // mismo getExpenseEffectiveAmount para fijos/variables, mismas tarjetas
 // proyectadas de loadCardTxnsForMonth y mismas cuotas activas que usa
@@ -1284,6 +1290,17 @@ async function calculateMonthLeftover(month, year) {
   return { ...fin, totalLeftover };
 }
 
+// Única fuente de verdad para comparar un ingreso automático YA GUARDADO
+// contra lo que el cierre calcularía HOY para su propio mes vinculado
+// (income.linked_month/linked_year). La usan renderIngresos() (badge
+// "Revisar") y autoCarryOverPreviousMonth() (toast de diferencia) — así nunca
+// hay una fórmula para mostrar/guardar y otra distinta para comparar.
+async function getExpectedCarryOverForIncome(income) {
+  const { linked_month, linked_year, month, year } = income;
+  const summary = await calculateMonthLeftover(linked_month, linked_year);
+  return { linked_month, linked_year, month, year, expectedAmount: summary.totalLeftover };
+}
+
 // Busca el/los ingreso(s) "Resto del mes pasado" ya presentes en un mes
 // destino. Matchea primero de forma estricta (source='month_closeover' +
 // linked_month/linked_year exactos); si no encuentra nada así, cae a un match
@@ -1353,7 +1370,6 @@ async function autoCarryOverPreviousMonth() {
     let prevMonth = APP.currentMonth - 1, prevYear = APP.currentYear;
     if (prevMonth < 1) { prevMonth = 12; prevYear--; }
 
-    const summary = await calculateMonthLeftover(prevMonth, prevYear);
     const { existing, duplicates } = await findAutoCarryOverIncome(APP.currentMonth, APP.currentYear, prevMonth, prevYear);
     const notes = `Generado automáticamente desde cierre de mes ${String(prevMonth).padStart(2,'0')}/${prevYear}`;
     let changed = false;
@@ -1366,6 +1382,7 @@ async function autoCarryOverPreviousMonth() {
     } else if (!existing) {
       // Solo se crea si no existe todavía. Nunca se actualiza un ingreso
       // automático existente desde acá — eso queda para "Cerrar mes" manual.
+      const summary = await calculateMonthLeftover(prevMonth, prevYear);
       if (summary.totalLeftover > 0) {
         await dbInsert('incomes', {
           description: 'Resto del mes pasado', amount: summary.totalLeftover,
@@ -1376,9 +1393,14 @@ async function autoCarryOverPreviousMonth() {
         changed = true;
         toast('Resto del mes pasado creado ✓');
       }
-    } else if (Math.abs((+existing.amount || 0) - summary.totalLeftover) > 0.005) {
-      // Ya existe y el valor recalculado difiere: se avisa, pero NO se toca el monto guardado.
-      toast('El resto del mes pasado difiere del cálculo actual. Revisar cierre.', 'warning');
+    } else {
+      // Ya existe: comparar con el mismo helper/tolerancia que usa el badge de
+      // Ingresos. Si coincide (dentro de 1 centavo), no hacer ni avisar nada —
+      // recién cerrado el mes esto debe dar exactamente igual.
+      const expected = await getExpectedCarryOverForIncome(existing);
+      if (moneyDiffers(existing.amount, expected.expectedAmount)) {
+        toast('El resto del mes pasado difiere del cálculo actual. Revisar cierre.', 'warning');
+      }
     }
 
     if (changed && ['ingresos', 'dashboard', 'ahorro', 'anual'].includes(APP.currentSection)) {
@@ -1432,7 +1454,7 @@ async function openCloseMonthModal() {
       </tr>`).join('')
     : `<tr><td colspan="7" style="color:var(--text-3)">Ningún gasto fijo/variable tuvo movimientos este mes.</td></tr>`;
 
-  const amountChanged = existing && Math.abs((+existing.amount||0) - summary.totalLeftover) > 0.005;
+  const amountChanged = existing && moneyDiffers(existing.amount, summary.totalLeftover);
 
   openModal(`
     <h2 class="modal-title">Cerrar mes · ${mesLabel}</h2>
@@ -1509,15 +1531,16 @@ async function renderIngresos() {
   const total = rows.reduce((s,r) => s + (+r.amount||0), 0);
 
   // Para los ingresos automáticos ("Resto del mes pasado"), recalcula el mes
-  // vinculado y marca si el monto guardado difiere del cálculo actual. Nunca
-  // se modifica el ingreso acá — es solo una alerta visual para revisar desde
-  // "Cerrar mes" en el mes vinculado.
+  // vinculado (mismo helper que autoCarryOverPreviousMonth) y marca si el
+  // monto guardado difiere del cálculo actual, con tolerancia de centavos.
+  // Nunca se modifica el ingreso acá — es solo una alerta visual para revisar
+  // desde "Cerrar mes" en el mes vinculado.
   const autoRows = rows.filter(r => r.source === 'month_closeover' && r.linked_month && r.linked_year);
   const mismatchIds = new Set();
   if (autoRows.length) {
-    const recalcs = await Promise.all(autoRows.map(r => calculateMonthLeftover(r.linked_month, r.linked_year)));
+    const expectations = await Promise.all(autoRows.map(r => getExpectedCarryOverForIncome(r)));
     autoRows.forEach((r, i) => {
-      if (Math.abs((+r.amount||0) - recalcs[i].totalLeftover) > 0.005) mismatchIds.add(r.id);
+      if (moneyDiffers(r.amount, expectations[i].expectedAmount)) mismatchIds.add(r.id);
     });
   }
 
