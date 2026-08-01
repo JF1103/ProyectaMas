@@ -1156,11 +1156,17 @@ function getNextMonthYear(month, year) {
   return { month: m, year: y };
 }
 
-// Fuente única de verdad para el saldo disponible de un mes: reutiliza
-// exactamente la misma lógica que renderDashboard() (mismas queries, mismo
-// getExpenseEffectiveAmount para fijos/variables, mismas tarjetas proyectadas
-// de loadCardTxnsForMonth y mismas cuotas activas).
-// Además calcula el ajuste REAL de presupuesto de cada gasto fijo/variable,
+// Fuente única de verdad para el cierre/carryover de un mes: mismas queries y
+// mismo getExpenseEffectiveAmount para fijos/variables, mismas tarjetas
+// proyectadas de loadCardTxnsForMonth y mismas cuotas activas que usa
+// renderDashboard() (Dashboard sigue calculando el suyo por separado y no se
+// toca acá).
+// IMPORTANTE: para el cierre, los ingresos con source='month_closeover' (los
+// "Resto del mes pasado" de arrastres anteriores) se EXCLUYEN de la base de
+// ingresos — si no, cada cierre arrastraría el arrastre anterior y el monto
+// se infla mes a mes. El Dashboard y la sección Ingresos siguen mostrando
+// esos ingresos con normalidad; esto solo afecta el cálculo interno del cierre.
+// También calcula el ajuste REAL de presupuesto de cada gasto fijo/variable,
 // pero SOLO para gastos que tienen al menos un movimiento cargado (add o
 // subtract/descuento). Para esos: adjustment = budgetGross - usedAmount,
 // donde usedAmount = spentReal + reduction (NO se suma reduction directo).
@@ -1176,24 +1182,50 @@ async function calculateMonthFinancialSummary(month, year) {
     loadCardTxnsForMonth(month, year),
     dbSelect('independent_installments', { status: 'active' })
   ]);
-
   const [fixedSummary, varSummary] = await Promise.all([
     computeExpenseMovementSummary(fixed),
     computeExpenseMovementSummary(variable)
   ]);
 
-  const totalIncomes      = incomes.reduce((s,r) => s + (+r.amount||0), 0);
+  // Ingresos reales del mes (excluyen arrastres previos) vs. ingresos
+  // excluidos (source='month_closeover'). El total de ambos = total de la
+  // tabla incomes para este mes (lo que muestra el Dashboard/Ingresos).
+  const includedIncomes = incomes.filter(r => r.source !== 'month_closeover');
+  const excludedCarryoverIncomes = incomes.filter(r => r.source === 'month_closeover');
+
+  console.groupCollapsed(`[calculateMonthFinancialSummary] Ingresos ${String(month).padStart(2,'0')}/${year}`);
+  console.log('Usados para el cierre (source != month_closeover):');
+  console.table(includedIncomes.map(r => ({
+    description: r.description, amount: +r.amount || 0, source: r.source || '—',
+    linked_month: r.linked_month ?? '—', linked_year: r.linked_year ?? '—'
+  })));
+  console.log('Excluidos del cierre (source = month_closeover, arrastres previos):');
+  console.table(excludedCarryoverIncomes.map(r => ({
+    description: r.description, amount: +r.amount || 0, source: r.source || '—',
+    linked_month: r.linked_month ?? '—', linked_year: r.linked_year ?? '—'
+  })));
+  console.groupEnd();
+
+  if (excludedCarryoverIncomes.length > 1) {
+    console.warn(`[calculateMonthFinancialSummary] ${excludedCarryoverIncomes.length} ingresos "Resto del mes pasado" en ${String(month).padStart(2,'0')}/${year} — posible duplicado de arrastre, revisar en Ingresos:`, excludedCarryoverIncomes);
+  }
+
+  const totalIncomesForClose   = includedIncomes.reduce((s,r) => s + (+r.amount||0), 0);
+  const excludedCarryoverTotal = excludedCarryoverIncomes.reduce((s,r) => s + (+r.amount||0), 0);
   const totalFixed        = fixed.reduce((s,r) => s + getExpenseEffectiveAmount(r, fixedSummary[r.id]?.effectiveForTotals), 0);
   const totalVariables    = variable.reduce((s,r) => s + getExpenseEffectiveAmount(r, varSummary[r.id]?.effectiveForTotals), 0);
   const totalCards        = allTxns.reduce((s,r) => s + txnARS(r), 0);
   const totalInstallments = installments.reduce((s,r) => s + (+r.installment_amount||0), 0);
   const totalExpenses     = totalFixed + totalVariables + totalCards + totalInstallments;
-  const availableBalance  = totalIncomes - totalExpenses;
+  const availableBalanceForClose = totalIncomesForClose - totalExpenses;
 
   // Ajuste real por fila: SOLO gastos con al menos un movimiento (add o
   // subtract). Se recorren TODOS los gastos fijos y variables del mes, sin
-  // importar nombre/categoría; los que no tienen movimientos quedan en 0.
+  // importar nombre/categoría; los que no tienen movimientos quedan en 0 y no
+  // entran en el desglose (adjustmentRows), para poder auditar exactamente qué
+  // gastos aportaron al cálculo.
   let movementAdjustmentSurplus = 0, movementAdjustmentOverspend = 0;
+  const adjustmentRows = [];
   [...fixed.map(r => ({ r, s: fixedSummary[r.id] })), ...variable.map(r => ({ r, s: varSummary[r.id] }))]
     .forEach(({ r, s }) => {
       const budgetGross = getExpenseBudget(r);
@@ -1204,44 +1236,83 @@ async function calculateMonthFinancialSummary(month, year) {
 
       const usedAmount = spentReal + reduction;
       const adjustment = budgetGross - usedAmount;
+      const type = adjustment > 0 ? 'sobrante' : adjustment < 0 ? 'excedente' : 'sin ajuste';
       if (adjustment > 0) movementAdjustmentSurplus   += adjustment;
       else if (adjustment < 0) movementAdjustmentOverspend += -adjustment;
+
+      adjustmentRows.push({
+        id: r.id, description: r.description, budgetGross, spentReal, reduction,
+        usedAmount, adjustment, type
+      });
     });
   const netBudgetAdjustment = movementAdjustmentSurplus - movementAdjustmentOverspend;
 
   return {
     month, year,
-    totalIncomes, totalFixed, totalVariables, totalCards, totalInstallments,
-    totalExpenses, availableBalance,
-    movementAdjustmentSurplus, movementAdjustmentOverspend, netBudgetAdjustment
+    totalIncomesForClose, excludedCarryoverTotal, excludedCarryoverCount: excludedCarryoverIncomes.length,
+    totalFixed, totalVariables, totalCards, totalInstallments,
+    totalExpenses, availableBalanceForClose,
+    movementAdjustmentSurplus, movementAdjustmentOverspend, netBudgetAdjustment,
+    adjustmentRows
   };
 }
 
-// "Resto del mes pasado" = saldo disponible del Dashboard del mes anterior,
-// ajustado SOLO por gastos fijos/variables que tuvieron movimientos reales
-// (add y/o subtract) cargados: adjustment = budgetGross - (spentReal + reduction).
-// Gastos sin ningún movimiento no aportan nada (no se suma su presupuesto
-// completo por no haberse tocado).
+// "Resto del mes pasado" = saldo base de cierre del mes anterior (ingresos
+// reales, SIN arrastres previos) ajustado SOLO por gastos fijos/variables que
+// tuvieron movimientos reales (add y/o subtract) cargados:
+// adjustment = budgetGross - (spentReal + reduction). Gastos sin ningún
+// movimiento no aportan nada (no se suma su presupuesto completo por no
+// haberse tocado).
 // Si el resultado es negativo o cero, no hay nada para transferir (leftover = 0).
 async function calculateMonthLeftover(month, year) {
   const fin = await calculateMonthFinancialSummary(month, year);
-  const totalLeftover = Math.max(0, fin.availableBalance + fin.netBudgetAdjustment);
+  const totalLeftover = Math.max(0, fin.availableBalanceForClose + fin.netBudgetAdjustment);
+
+  // Debug auditable: permite ver de dónde sale cada peso del cálculo.
+  console.groupCollapsed(`[calculateMonthLeftover] ${String(month).padStart(2,'0')}/${year}`);
+  console.log('availableBalanceForClose (ingresos reales - gastos):', fin.availableBalanceForClose);
+  console.log('excludedCarryoverTotal (arrastres previos, no incluidos):', fin.excludedCarryoverTotal);
+  console.table(fin.adjustmentRows.map(r => ({
+    description: r.description, budgetGross: r.budgetGross, spentReal: r.spentReal,
+    reduction: r.reduction, usedAmount: r.usedAmount, adjustment: r.adjustment, type: r.type
+  })));
+  console.log('totalPositiveAdjustments:', fin.movementAdjustmentSurplus);
+  console.log('totalOverspend:', fin.movementAdjustmentOverspend);
+  console.log('totalLeftover:', totalLeftover);
+  console.groupEnd();
+
   return { ...fin, totalLeftover };
 }
 
-// Cierra un mes: calcula el sobrante y lo pasa como ingreso "Resto del mes pasado"
+// Busca el/los ingreso(s) "Resto del mes pasado" ya presentes en un mes
+// destino. Matchea primero de forma estricta (source='month_closeover' +
+// linked_month/linked_year exactos); si no encuentra nada así, cae a un match
+// amplio solo por description+month/year, para no duplicar filas creadas por
+// versiones anteriores de esta función que todavía no guardaban
+// source/linked_month/linked_year. Si hay más de una fila "Resto del mes
+// pasado" en el mismo mes destino (arrastre duplicado de sesiones previas),
+// duplicates=true — el llamador debe avisar y NO insertar una fila más.
+async function findAutoCarryOverIncome(destMonth, destYear, srcMonth, srcYear) {
+  const allAuto = await dbSelect('incomes', { month: destMonth, year: destYear, description: 'Resto del mes pasado' });
+  const strict = allAuto.find(r => r.source === 'month_closeover' && r.linked_month === srcMonth && r.linked_year === srcYear);
+  const existing = strict || allAuto[0] || null;
+  if (allAuto.length > 1) {
+    console.warn(`[findAutoCarryOverIncome] ${allAuto.length} ingresos "Resto del mes pasado" en ${String(destMonth).padStart(2,'0')}/${destYear} — revisar y consolidar manualmente en Ingresos:`, allAuto);
+  }
+  return { existing, duplicates: allAuto.length > 1, all: allAuto };
+}
+
+// Cierra un mes: calcula el resto y lo pasa como ingreso "Resto del mes pasado"
 // al mes siguiente. No toca gastos, tarjetas, ingresos manuales ni movimientos.
 // Si ya existe un ingreso automático para ese mes destino, lo actualiza (no duplica).
+// Esta es la ÚNICA vía que actualiza un ingreso automático ya existente — se
+// llama solo con confirmación explícita del usuario desde el modal "Cerrar mes".
 async function closeMonthAndCarryOver(month, year) {
   const summary = await calculateMonthLeftover(month, year);
-  if (summary.totalLeftover <= 0) return { ...summary, created: false, updated: false };
+  if (summary.totalLeftover <= 0) return { ...summary, created: false, updated: false, duplicates: false };
 
   const next = getNextMonthYear(month, year);
-  const matches = await dbSelect('incomes', {
-    month: next.month, year: next.year, description: 'Resto del mes pasado',
-    source: 'month_closeover', linked_month: month, linked_year: year
-  });
-  const existing = matches[0];
+  const { existing, duplicates } = await findAutoCarryOverIncome(next.month, next.year, month, year);
   const notes = `Generado automáticamente desde cierre de mes ${String(month).padStart(2,'0')}/${year}`;
 
   if (existing) {
@@ -1257,12 +1328,16 @@ async function closeMonthAndCarryOver(month, year) {
       month: next.month, year: next.year
     });
   }
-  return { ...summary, nextMonth: next.month, nextYear: next.year, updated: !!existing, created: !existing };
+  return { ...summary, nextMonth: next.month, nextYear: next.year, updated: !!existing, created: !existing, duplicates };
 }
 
 // ------------------------------------------------------------
-// Arrastre automático: al entrar a un mes, si no existe el ingreso
-// "Resto del mes pasado" del mes anterior, lo calcula y lo crea/actualiza.
+// Arrastre automático: al entrar a un mes, si NO existe el ingreso
+// "Resto del mes pasado" del mes anterior, lo calcula y lo crea.
+// Si YA existe, esta función NUNCA lo pisa: solo lo detecta y, si el monto
+// calculado hoy difiere del guardado, avisa por toast para que el usuario lo
+// revise manualmente desde "Cerrar mes". Así la navegación/refresh nunca
+// cambia un ingreso ya creado por su cuenta.
 // No duplica (se identifica por description+source+linked_month+linked_year+mes/año
 // destino) y no toca ingresos manuales. Guard _isAutoCarryOverRunning evita
 // reentradas (llamadas concurrentes desde showApp/cambio de mes/realtime).
@@ -1279,16 +1354,19 @@ async function autoCarryOverPreviousMonth() {
     if (prevMonth < 1) { prevMonth = 12; prevYear--; }
 
     const summary = await calculateMonthLeftover(prevMonth, prevYear);
-    const matches = await dbSelect('incomes', {
-      month: APP.currentMonth, year: APP.currentYear, description: 'Resto del mes pasado',
-      source: 'month_closeover', linked_month: prevMonth, linked_year: prevYear
-    });
-    const existing = matches[0];
+    const { existing, duplicates } = await findAutoCarryOverIncome(APP.currentMonth, APP.currentYear, prevMonth, prevYear);
     const notes = `Generado automáticamente desde cierre de mes ${String(prevMonth).padStart(2,'0')}/${prevYear}`;
     let changed = false;
 
-    if (summary.totalLeftover > 0) {
-      if (!existing) {
+    if (duplicates) {
+      // Ya hay más de un ingreso "Resto del mes pasado" este mes (arrastre
+      // duplicado de una sesión anterior). No se crea otro ni se toca ninguno
+      // automáticamente — hay que consolidarlos a mano desde Ingresos.
+      toast('Hay más de un ingreso "Resto del mes pasado" este mes. Revisar y consolidar en Ingresos.', 'warning');
+    } else if (!existing) {
+      // Solo se crea si no existe todavía. Nunca se actualiza un ingreso
+      // automático existente desde acá — eso queda para "Cerrar mes" manual.
+      if (summary.totalLeftover > 0) {
         await dbInsert('incomes', {
           description: 'Resto del mes pasado', amount: summary.totalLeftover,
           person: 'Ambos', income_date: null, notes,
@@ -1296,28 +1374,15 @@ async function autoCarryOverPreviousMonth() {
           month: APP.currentMonth, year: APP.currentYear
         });
         changed = true;
-      } else if (Math.abs((+existing.amount || 0) - summary.totalLeftover) > 0.005) {
-        await dbUpdate('incomes', existing.id, {
-          amount: summary.totalLeftover, notes,
-          source: 'month_closeover', linked_month: prevMonth, linked_year: prevYear
-        });
-        changed = true;
+        toast('Resto del mes pasado creado ✓');
       }
-    } else if (existing && (+existing.amount || 0) !== 0) {
-      // El sobrante pasó a ser 0 (ej: se corrigió el mes anterior). Se prefiere
-      // dejar el ingreso automático en 0 antes que borrarlo (no se pisan ingresos manuales).
-      await dbUpdate('incomes', existing.id, {
-        amount: 0, notes,
-        source: 'month_closeover', linked_month: prevMonth, linked_year: prevYear
-      });
-      changed = true;
+    } else if (Math.abs((+existing.amount || 0) - summary.totalLeftover) > 0.005) {
+      // Ya existe y el valor recalculado difiere: se avisa, pero NO se toca el monto guardado.
+      toast('El resto del mes pasado difiere del cálculo actual. Revisar cierre.', 'warning');
     }
 
-    if (changed) {
-      toast('Resto del mes pasado actualizado');
-      if (['ingresos', 'dashboard', 'ahorro', 'anual'].includes(APP.currentSection)) {
-        loadCurrentSection();
-      }
+    if (changed && ['ingresos', 'dashboard', 'ahorro', 'anual'].includes(APP.currentSection)) {
+      loadCurrentSection();
     }
     return { changed };
   } catch (e) {
@@ -1339,36 +1404,79 @@ async function openCloseMonthModal() {
   const next = getNextMonthYear(month, year);
   const nextLabel = `${monthName(next.month)} ${next.year}`;
 
+  // Ingreso automático existente en el mes destino (si ya se creó antes). El
+  // botón manual es la única vía para actualizarlo — se muestra el monto
+  // guardado junto al recalculado para que la comparación sea explícita.
+  const { existing, duplicates } = await findAutoCarryOverIncome(next.month, next.year, month, year);
+
   if (summary.totalLeftover <= 0) {
     openModal(`
       <h2 class="modal-title">Cerrar mes · ${mesLabel}</h2>
-      <p style="color:var(--text-2);margin-bottom:1rem">No hay sobrante para transferir al mes siguiente.</p>
+      <p style="color:var(--text-2);margin-bottom:1rem">No hay resto para transferir al mes siguiente${existing ? ` (ingreso actual en ${nextLabel}: ${fmtARS(existing.amount)})` : ''}.</p>
       <div class="form-actions">
         <button class="btn btn--ghost" onclick="closeModal()">Cerrar</button>
       </div>`);
     return;
   }
 
+  const adjustmentRowsHtml = summary.adjustmentRows.length
+    ? summary.adjustmentRows.map(r => `
+      <tr>
+        <td>${r.description}</td>
+        <td class="mono" style="text-align:right">${fmtARS(r.budgetGross)}</td>
+        <td class="mono" style="text-align:right">${fmtARS(r.spentReal)}</td>
+        <td class="mono" style="text-align:right">${fmtARS(r.reduction)}</td>
+        <td class="mono" style="text-align:right">${fmtARS(r.usedAmount)}</td>
+        <td class="mono" style="text-align:right;color:${r.adjustment>0?'var(--success)':r.adjustment<0?'var(--danger)':'inherit'}">${fmtARS(r.adjustment)}</td>
+        <td>${r.type}</td>
+      </tr>`).join('')
+    : `<tr><td colspan="7" style="color:var(--text-3)">Ningún gasto fijo/variable tuvo movimientos este mes.</td></tr>`;
+
+  const amountChanged = existing && Math.abs((+existing.amount||0) - summary.totalLeftover) > 0.005;
+
   openModal(`
     <h2 class="modal-title">Cerrar mes · ${mesLabel}</h2>
-    <div style="display:flex;flex-direction:column;gap:.5rem;margin-bottom:1.25rem">
-      <div style="display:flex;justify-content:space-between;font-size:.85rem"><span style="color:var(--text-3)">Ingresos</span><span class="mono">${fmtARS(summary.totalIncomes)}</span></div>
+    <div style="display:flex;flex-direction:column;gap:.5rem;margin-bottom:1rem">
+      <div style="display:flex;justify-content:space-between;font-size:.85rem"><span style="color:var(--text-3)">Ingresos reales del mes</span><span class="mono">${fmtARS(summary.totalIncomesForClose)}</span></div>
+      ${summary.excludedCarryoverCount > 0 ? `<div style="display:flex;justify-content:space-between;font-size:.8rem"><span style="color:var(--text-3)">Arrastres previos excluidos (${summary.excludedCarryoverCount})</span><span class="mono" style="color:var(--text-3)">${fmtARS(summary.excludedCarryoverTotal)}</span></div>` : ''}
       <div style="display:flex;justify-content:space-between;font-size:.85rem"><span style="color:var(--text-3)">Gastos fijos</span><span class="mono">${fmtARS(summary.totalFixed)}</span></div>
       <div style="display:flex;justify-content:space-between;font-size:.85rem"><span style="color:var(--text-3)">Gastos variables</span><span class="mono">${fmtARS(summary.totalVariables)}</span></div>
       <div style="display:flex;justify-content:space-between;font-size:.85rem"><span style="color:var(--text-3)">Tarjetas</span><span class="mono">${fmtARS(summary.totalCards)}</span></div>
       <div style="display:flex;justify-content:space-between;font-size:.85rem"><span style="color:var(--text-3)">Cuotas</span><span class="mono">${fmtARS(summary.totalInstallments)}</span></div>
-      <div style="display:flex;justify-content:space-between;font-size:.85rem;border-top:1px solid var(--border);padding-top:.5rem;margin-top:.25rem"><span style="color:var(--text-3)">Saldo disponible Dashboard</span><span class="mono">${fmtARS(summary.availableBalance)}</span></div>
-      <div style="display:flex;justify-content:space-between;font-size:.85rem"><span style="color:var(--text-3)">+ Ajustes por presupuestos con movimientos</span><span class="mono" style="color:var(--success)">${fmtARS(summary.movementAdjustmentSurplus)}</span></div>
-      <div style="display:flex;justify-content:space-between;font-size:.85rem"><span style="color:var(--text-3)">− Excedentes</span><span class="mono" style="color:var(--danger)">${fmtARS(summary.movementAdjustmentOverspend)}</span></div>
+      <div style="display:flex;justify-content:space-between;font-size:.85rem;border-top:1px solid var(--border);padding-top:.5rem;margin-top:.25rem"><span style="color:var(--text-3)">Saldo base para cierre</span><span class="mono">${fmtARS(summary.availableBalanceForClose)}</span></div>
+    </div>
+
+    <h3 style="font-size:.8rem;font-weight:600;color:var(--text-2);text-transform:uppercase;letter-spacing:.05em;margin-bottom:.5rem">Ajustes por gastos con movimientos</h3>
+    <div class="table-wrap" style="max-height:220px;overflow-y:auto;margin-bottom:1rem">
+      <table class="table" style="font-size:.78rem">
+        <thead><tr>
+          <th>Descripción</th><th style="text-align:right">Presupuesto</th><th style="text-align:right">Real (add)</th>
+          <th style="text-align:right">Descuento (subtract)</th><th style="text-align:right">Usado total</th>
+          <th style="text-align:right">Ajuste</th><th>Tipo</th>
+        </tr></thead>
+        <tbody>${adjustmentRowsHtml}</tbody>
+      </table>
+    </div>
+
+    <div style="display:flex;flex-direction:column;gap:.5rem;margin-bottom:1.25rem">
+      <div style="display:flex;justify-content:space-between;font-size:.85rem"><span style="color:var(--text-3)">Total ajustes positivos</span><span class="mono" style="color:var(--success)">${fmtARS(summary.movementAdjustmentSurplus)}</span></div>
+      <div style="display:flex;justify-content:space-between;font-size:.85rem"><span style="color:var(--text-3)">Total excedentes</span><span class="mono" style="color:var(--danger)">${fmtARS(summary.movementAdjustmentOverspend)}</span></div>
+      <div style="display:flex;justify-content:space-between;font-size:.85rem"><span style="color:var(--text-3)">Ajuste neto</span><span class="mono">${fmtARS(summary.netBudgetAdjustment)}</span></div>
       <div style="display:flex;justify-content:space-between;font-size:.9rem;font-weight:700;border-top:1px solid var(--border);padding-top:.5rem;margin-top:.25rem">
         <span>Resto final a transferir</span><span class="mono" style="color:var(--success)">${fmtARS(summary.totalLeftover)}</span>
       </div>
       <div style="display:flex;justify-content:space-between;font-size:.85rem"><span style="color:var(--text-3)">Mes destino del ingreso</span><span>${nextLabel}</span></div>
+      ${existing ? `<div style="display:flex;justify-content:space-between;font-size:.85rem"><span style="color:var(--text-3)">Monto actual en ${nextLabel}</span><span class="mono" style="color:${amountChanged?'var(--warning)':'inherit'}">${fmtARS(existing.amount)}</span></div>` : ''}
     </div>
-    <p style="font-size:.8rem;color:var(--text-2);margin-bottom:1.25rem">Se creará un ingreso en el mes siguiente llamado "Resto del mes pasado" por ${fmtARS(summary.totalLeftover)}. Esta acción no borra ni modifica los gastos del mes actual.</p>
+    ${duplicates ? `<p style="font-size:.8rem;color:var(--warning);margin-bottom:.75rem">⚠️ Hay más de un ingreso "Resto del mes pasado" en ${nextLabel}. Confirmar acá actualiza solo el primero encontrado — revisá y eliminá los duplicados manualmente desde Ingresos.</p>` : ''}
+    <p style="font-size:.8rem;color:var(--text-2);margin-bottom:1.25rem">
+      ${existing
+        ? `Ya existe un ingreso "Resto del mes pasado" en ${nextLabel}${amountChanged ? ` por ${fmtARS(existing.amount)}, distinto del recalculado (${fmtARS(summary.totalLeftover)})` : ''}. Esta acción no borra ni modifica los gastos del mes actual, solo actualiza ese ingreso.`
+        : `Se creará un ingreso en ${nextLabel} llamado "Resto del mes pasado" por ${fmtARS(summary.totalLeftover)}. Esta acción no borra ni modifica los gastos del mes actual.`}
+    </p>
     <div class="form-actions">
       <button class="btn btn--ghost" onclick="closeModal()">Cancelar</button>
-      <button class="btn btn--primary" onclick="confirmCloseMonth(${month},${year})">Confirmar cierre</button>
+      <button class="btn btn--primary" onclick="confirmCloseMonth(${month},${year})">${existing ? `Actualizar ingreso de ${monthName(next.month)}` : 'Confirmar cierre'}</button>
     </div>`);
 }
 
@@ -1381,6 +1489,9 @@ async function confirmCloseMonth(month, year) {
       return;
     }
     toast(`Ingreso "Resto del mes pasado" ${result.updated ? 'actualizado' : 'creado'} en ${monthName(result.nextMonth)} ${result.nextYear} ✓`);
+    if (result.duplicates) {
+      toast('Quedaban ingresos "Resto del mes pasado" duplicados en ese mes. Revisalos en Ingresos.', 'warning');
+    }
     loadCurrentSection();
   } catch (e) {
     console.error('[closeMonthAndCarryOver] Error:', e);
@@ -1396,6 +1507,19 @@ async function renderIngresos() {
   const rows = await dbSelect('incomes', { month: APP.currentMonth, year: APP.currentYear });
   APP.cache.incomes = rows;
   const total = rows.reduce((s,r) => s + (+r.amount||0), 0);
+
+  // Para los ingresos automáticos ("Resto del mes pasado"), recalcula el mes
+  // vinculado y marca si el monto guardado difiere del cálculo actual. Nunca
+  // se modifica el ingreso acá — es solo una alerta visual para revisar desde
+  // "Cerrar mes" en el mes vinculado.
+  const autoRows = rows.filter(r => r.source === 'month_closeover' && r.linked_month && r.linked_year);
+  const mismatchIds = new Set();
+  if (autoRows.length) {
+    const recalcs = await Promise.all(autoRows.map(r => calculateMonthLeftover(r.linked_month, r.linked_year)));
+    autoRows.forEach((r, i) => {
+      if (Math.abs((+r.amount||0) - recalcs[i].totalLeftover) > 0.005) mismatchIds.add(r.id);
+    });
+  }
 
   sec.innerHTML = `
     <div class="section-top">
@@ -1418,7 +1542,7 @@ async function renderIngresos() {
         <tbody id="incomes-tbody">
           ${rows.length === 0
             ? `<tr><td colspan="6"><div class="table-empty">Sin ingresos registrados este mes. <button class="btn btn--primary btn--sm" onclick="openIngresosForm()">Agregar</button></div></td></tr>`
-            : rows.map(r => ingresosRow(r)).join('')}
+            : rows.map(r => ingresosRow(r, mismatchIds.has(r.id))).join('')}
         </tbody>
       </table>
     </div>
@@ -1429,10 +1553,10 @@ async function renderIngresos() {
     </div>` : ''}`;
 }
 
-function ingresosRow(r) {
+function ingresosRow(r, mismatch = false) {
   const isAuto = r.source === 'month_closeover';
   return `<tr>
-    <td><strong>${r.description}</strong>${isAuto ? ' <span class="badge badge--neutral" title="Generado automáticamente desde Cierre de mes">🔒 Automático</span>' : ''}</td>
+    <td><strong>${r.description}</strong>${isAuto ? ' <span class="badge badge--neutral" title="Generado automáticamente desde Cierre de mes">🔒 Automático</span>' : ''}${mismatch ? ' <span class="badge badge--warning" title="El resto del mes pasado difiere del cálculo actual. Revisar cierre.">⚠️ Revisar</span>' : ''}</td>
     <td><span class="badge badge--info">${r.person||'—'}</span></td>
     <td>${r.income_date ? fmtDate(r.income_date) : '—'}</td>
     <td style="text-align:right" class="mono" style="color:var(--success)"><strong>${fmtARS(r.amount)}</strong></td>
