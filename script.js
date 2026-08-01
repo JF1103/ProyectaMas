@@ -1158,9 +1158,13 @@ function getNextMonthYear(month, year) {
 
 // Fuente única de verdad para el saldo disponible de un mes: reutiliza
 // exactamente la misma lógica que renderDashboard() (mismas queries, mismo
-// getExpenseEffectiveAmount/computeRealAmounts para fijos/variables, mismas
-// tarjetas proyectadas de loadCardTxnsForMonth y mismas cuotas activas).
-// Dashboard y cierre/arrastre de mes SIEMPRE deben leer de acá.
+// getExpenseEffectiveAmount para fijos/variables, mismas tarjetas proyectadas
+// de loadCardTxnsForMonth y mismas cuotas activas).
+// Además calcula el ajuste por presupuesto (budgetDiff) de cada gasto fijo/
+// variable: budgetGross - (spentReal + reduction). Positivo = sobrante de
+// presupuesto no consumido (se devuelve); negativo = excedente por encima del
+// presupuesto (se descuenta). Este ajuste es lo que separa el "saldo disponible"
+// que muestra el Dashboard del "resto real" que debe viajar al mes siguiente.
 async function calculateMonthFinancialSummary(month, year) {
   const [incomes, fixed, variable, cards, allTxns, installments] = await Promise.all([
     dbSelect('incomes',    { month, year }),
@@ -1171,32 +1175,51 @@ async function calculateMonthFinancialSummary(month, year) {
     dbSelect('independent_installments', { status: 'active' })
   ]);
 
-  const [fixedReal, varReal] = await Promise.all([
-    computeRealAmounts(fixed),
-    computeRealAmounts(variable)
+  const [fixedSummary, varSummary] = await Promise.all([
+    computeExpenseMovementSummary(fixed),
+    computeExpenseMovementSummary(variable)
   ]);
 
   const totalIncomes      = incomes.reduce((s,r) => s + (+r.amount||0), 0);
-  const totalFixed        = fixed.reduce((s,r) => s + getExpenseEffectiveAmount(r, fixedReal[r.id]), 0);
-  const totalVariables    = variable.reduce((s,r) => s + getExpenseEffectiveAmount(r, varReal[r.id]), 0);
+  const totalFixed        = fixed.reduce((s,r) => s + getExpenseEffectiveAmount(r, fixedSummary[r.id]?.effectiveForTotals), 0);
+  const totalVariables    = variable.reduce((s,r) => s + getExpenseEffectiveAmount(r, varSummary[r.id]?.effectiveForTotals), 0);
   const totalCards        = allTxns.reduce((s,r) => s + txnARS(r), 0);
   const totalInstallments = installments.reduce((s,r) => s + (+r.installment_amount||0), 0);
   const totalExpenses     = totalFixed + totalVariables + totalCards + totalInstallments;
   const availableBalance  = totalIncomes - totalExpenses;
 
+  // budgetDiff por fila = budgetGross - (spentReal + reduction), sin tope en 0.
+  // Se recorren TODOS los gastos fijos y variables del mes, sin importar nombre/categoría.
+  let budgetSurplusTotal = 0, budgetOverspendTotal = 0;
+  [...fixed.map(r => ({ r, s: fixedSummary[r.id] })), ...variable.map(r => ({ r, s: varSummary[r.id] }))]
+    .forEach(({ r, s }) => {
+      const budgetGross = getExpenseBudget(r);
+      const spentReal    = s?.spentReal ?? 0;
+      const reduction    = s?.reduction ?? 0;
+      const usedAmount    = spentReal + reduction;
+      const budgetDiff    = budgetGross - usedAmount;
+      if (budgetDiff > 0) budgetSurplusTotal   += budgetDiff;
+      else if (budgetDiff < 0) budgetOverspendTotal += -budgetDiff;
+    });
+  const netBudgetAdjustment = budgetSurplusTotal - budgetOverspendTotal;
+
   return {
     month, year,
     totalIncomes, totalFixed, totalVariables, totalCards, totalInstallments,
-    totalExpenses, availableBalance
+    totalExpenses, availableBalance,
+    budgetSurplusTotal, budgetOverspendTotal, netBudgetAdjustment
   };
 }
 
-// "Resto del mes pasado" = saldo disponible real del mes (el mismo número que
-// muestra el Dashboard), nunca la suma aislada de sobrantes por presupuesto.
-// Si el saldo es negativo, no hay nada para transferir (leftover = 0).
+// "Resto del mes pasado" = saldo disponible del Dashboard del mes anterior,
+// ajustado por los presupuestos de gastos fijos/variables que no se consumieron
+// del todo (se suman) o que se excedieron (se restan). El Dashboard reserva el
+// presupuesto máximo del mes; este ajuste devuelve al resto lo que realmente
+// no se gastó y descuenta lo que se gastó de más.
+// Si el resultado es negativo o cero, no hay nada para transferir (leftover = 0).
 async function calculateMonthLeftover(month, year) {
   const fin = await calculateMonthFinancialSummary(month, year);
-  const totalLeftover = Math.max(0, fin.availableBalance);
+  const totalLeftover = Math.max(0, fin.availableBalance + fin.netBudgetAdjustment);
   return { ...fin, totalLeftover };
 }
 
@@ -1328,9 +1351,11 @@ async function openCloseMonthModal() {
       <div style="display:flex;justify-content:space-between;font-size:.85rem"><span style="color:var(--text-3)">Gastos variables</span><span class="mono">${fmtARS(summary.totalVariables)}</span></div>
       <div style="display:flex;justify-content:space-between;font-size:.85rem"><span style="color:var(--text-3)">Tarjetas</span><span class="mono">${fmtARS(summary.totalCards)}</span></div>
       <div style="display:flex;justify-content:space-between;font-size:.85rem"><span style="color:var(--text-3)">Cuotas</span><span class="mono">${fmtARS(summary.totalInstallments)}</span></div>
-      <div style="display:flex;justify-content:space-between;font-size:.85rem"><span style="color:var(--text-3)">Total gastos</span><span class="mono">${fmtARS(summary.totalExpenses)}</span></div>
+      <div style="display:flex;justify-content:space-between;font-size:.85rem;border-top:1px solid var(--border);padding-top:.5rem;margin-top:.25rem"><span style="color:var(--text-3)">Saldo disponible Dashboard</span><span class="mono">${fmtARS(summary.availableBalance)}</span></div>
+      <div style="display:flex;justify-content:space-between;font-size:.85rem"><span style="color:var(--text-3)">+ Sobrantes de presupuestos</span><span class="mono" style="color:var(--success)">${fmtARS(summary.budgetSurplusTotal)}</span></div>
+      <div style="display:flex;justify-content:space-between;font-size:.85rem"><span style="color:var(--text-3)">− Excedentes de presupuestos</span><span class="mono" style="color:var(--danger)">${fmtARS(summary.budgetOverspendTotal)}</span></div>
       <div style="display:flex;justify-content:space-between;font-size:.9rem;font-weight:700;border-top:1px solid var(--border);padding-top:.5rem;margin-top:.25rem">
-        <span>Saldo disponible a transferir</span><span class="mono" style="color:var(--success)">${fmtARS(summary.totalLeftover)}</span>
+        <span>Resto final a transferir</span><span class="mono" style="color:var(--success)">${fmtARS(summary.totalLeftover)}</span>
       </div>
       <div style="display:flex;justify-content:space-between;font-size:.85rem"><span style="color:var(--text-3)">Mes destino del ingreso</span><span>${nextLabel}</span></div>
     </div>
