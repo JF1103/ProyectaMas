@@ -168,6 +168,7 @@ async function showApp() {
   showEl('app');
   initMonthSelectors();
   updateUserUI();
+  await autoCarryOverPreviousMonth();
   await loadCurrentSection();
   subscribeRealtime();
   startPolling();
@@ -282,7 +283,7 @@ function updateHeaderMonth() {
   setText('mobile-month-text', label);
 }
 
-function changeMonth(delta) {
+async function changeMonth(delta) {
   let m = APP.currentMonth + delta;
   let y = APP.currentYear;
   if (m > 12) { m = 1; y++; }
@@ -291,6 +292,7 @@ function changeMonth(delta) {
   $('month-select').value = m;
   $('year-select').value = y;
   updateHeaderMonth();
+  await autoCarryOverPreviousMonth();
   loadCurrentSection();
 }
 
@@ -937,8 +939,8 @@ function bindGlobalEvents() {
   // Mes/año
   $('prev-month-btn').addEventListener('click', () => changeMonth(-1));
   $('next-month-btn').addEventListener('click', () => changeMonth(1));
-  $('month-select').addEventListener('change', e => { APP.currentMonth = +e.target.value; updateHeaderMonth(); loadCurrentSection(); });
-  $('year-select').addEventListener('change',  e => { APP.currentYear  = +e.target.value; updateHeaderMonth(); loadCurrentSection(); });
+  $('month-select').addEventListener('change', async e => { APP.currentMonth = +e.target.value; updateHeaderMonth(); await autoCarryOverPreviousMonth(); loadCurrentSection(); });
+  $('year-select').addEventListener('change',  async e => { APP.currentYear  = +e.target.value; updateHeaderMonth(); await autoCarryOverPreviousMonth(); loadCurrentSection(); });
 
   // Offline/Online
   window.addEventListener('offline', () => setSyncStatus('offline'));
@@ -1191,7 +1193,8 @@ async function closeMonthAndCarryOver(month, year) {
 
   const next = getNextMonthYear(month, year);
   const matches = await dbSelect('incomes', {
-    month: next.month, year: next.year, description: 'Resto del mes pasado'
+    month: next.month, year: next.year, description: 'Resto del mes pasado',
+    source: 'month_closeover', linked_month: month, linked_year: year
   });
   const existing = matches[0];
   const notes = `Generado automáticamente desde cierre de mes ${String(month).padStart(2,'0')}/${year}`;
@@ -1210,6 +1213,74 @@ async function closeMonthAndCarryOver(month, year) {
     });
   }
   return { ...summary, nextMonth: next.month, nextYear: next.year, updated: !!existing, created: !existing };
+}
+
+// ------------------------------------------------------------
+// Arrastre automático: al entrar a un mes, si no existe el ingreso
+// "Resto del mes pasado" del mes anterior, lo calcula y lo crea/actualiza.
+// No duplica (se identifica por description+source+linked_month+linked_year+mes/año
+// destino) y no toca ingresos manuales. Guard _isAutoCarryOverRunning evita
+// reentradas (llamadas concurrentes desde showApp/cambio de mes/realtime).
+// ------------------------------------------------------------
+let _isAutoCarryOverRunning = false;
+
+async function autoCarryOverPreviousMonth() {
+  if (_isAutoCarryOverRunning) return { changed: false };
+  if (!APP.householdId) return { changed: false };
+
+  _isAutoCarryOverRunning = true;
+  try {
+    let prevMonth = APP.currentMonth - 1, prevYear = APP.currentYear;
+    if (prevMonth < 1) { prevMonth = 12; prevYear--; }
+
+    const summary = await calculateMonthLeftover(prevMonth, prevYear);
+    const matches = await dbSelect('incomes', {
+      month: APP.currentMonth, year: APP.currentYear, description: 'Resto del mes pasado',
+      source: 'month_closeover', linked_month: prevMonth, linked_year: prevYear
+    });
+    const existing = matches[0];
+    const notes = `Generado automáticamente desde cierre de mes ${String(prevMonth).padStart(2,'0')}/${prevYear}`;
+    let changed = false;
+
+    if (summary.totalLeftover > 0) {
+      if (!existing) {
+        await dbInsert('incomes', {
+          description: 'Resto del mes pasado', amount: summary.totalLeftover,
+          person: 'Ambos', income_date: null, notes,
+          source: 'month_closeover', linked_month: prevMonth, linked_year: prevYear,
+          month: APP.currentMonth, year: APP.currentYear
+        });
+        changed = true;
+      } else if (Math.abs((+existing.amount || 0) - summary.totalLeftover) > 0.005) {
+        await dbUpdate('incomes', existing.id, {
+          amount: summary.totalLeftover, notes,
+          source: 'month_closeover', linked_month: prevMonth, linked_year: prevYear
+        });
+        changed = true;
+      }
+    } else if (existing && (+existing.amount || 0) !== 0) {
+      // El sobrante pasó a ser 0 (ej: se corrigió el mes anterior). Se prefiere
+      // dejar el ingreso automático en 0 antes que borrarlo (no se pisan ingresos manuales).
+      await dbUpdate('incomes', existing.id, {
+        amount: 0, notes,
+        source: 'month_closeover', linked_month: prevMonth, linked_year: prevYear
+      });
+      changed = true;
+    }
+
+    if (changed) {
+      toast('Resto del mes pasado actualizado');
+      if (['ingresos', 'dashboard', 'ahorro', 'anual'].includes(APP.currentSection)) {
+        loadCurrentSection();
+      }
+    }
+    return { changed };
+  } catch (e) {
+    console.error('[autoCarryOverPreviousMonth] Error:', e);
+    return { changed: false };
+  } finally {
+    _isAutoCarryOverRunning = false;
+  }
 }
 
 async function openCloseMonthModal() {
