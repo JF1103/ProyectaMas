@@ -1319,33 +1319,101 @@ async function findAutoCarryOverIncome(destMonth, destYear, srcMonth, srcYear) {
   return { existing, duplicates: allAuto.length > 1, all: allAuto };
 }
 
+// ------------------------------------------------------------
+// Exclusiones de arrastre (tabla carryover_exclusions, ver
+// supabase-migration-carryover-exclusions.sql). Si el usuario elimina el
+// ingreso automático, se registra una exclusión persistente por hogar +
+// mes origen + mes destino y el arrastre automático no lo vuelve a crear.
+// Solo "Cerrar mes" manual (con confirmación) la quita.
+// Las RPC hacen el chequeo + escritura de forma atómica con un lock por
+// hogar/mes destino, evitando duplicados entre ambos usuarios.
+// ------------------------------------------------------------
+function isMissingDbObject(error) {
+  // RPC/tabla inexistente (migración aún no ejecutada)
+  return !!error && ['PGRST202', 'PGRST205', '42883', '42P01'].includes(error.code);
+}
+
+// Estricta: si la consulta falla, lanza (el llamador NO debe regenerar).
+async function isCarryOverExcluded(srcMonth, srcYear, destMonth, destYear) {
+  if (!APP.householdId) throw new Error('Sin hogar: no se puede verificar exclusión de arrastre');
+  const { data, error } = await APP.supabase.from('carryover_exclusions').select('id')
+    .eq('household_id', APP.householdId)
+    .eq('source_month', srcMonth).eq('source_year', srcYear)
+    .eq('target_month', destMonth).eq('target_year', destYear)
+    .limit(1);
+  if (error) {
+    console.error('[carryover] Error consultando carryover_exclusions:', error);
+    throw error;
+  }
+  return (data || []).length > 0;
+}
+
+// Sin fallbacks: cualquier error (incluida RPC inexistente) se propaga.
+async function carryOverRpc(fn, args) {
+  const { data, error } = await APP.supabase.rpc(fn, args);
+  if (error) {
+    if (isMissingDbObject(error)) console.error(`[carryover] RPC ${fn} no disponible — ejecutar supabase-migration-carryover-exclusions.sql`);
+    console.error(`[carryover] RPC ${fn} error:`, error);
+    throw error;
+  }
+  return { data };
+}
+
+// Crea el ingreso automático solo si no hay exclusión ni otro "Resto del mes
+// pasado" en el mes destino (chequeo atómico en la RPC). Devuelve
+// 'created' | 'excluded' | 'exists'.
+async function tryCreateCarryOverIncome(srcMonth, srcYear, destMonth, destYear, amount, notes) {
+  const res = await carryOverRpc('carryover_try_auto_create', {
+    p_source_month: srcMonth, p_source_year: srcYear,
+    p_target_month: destMonth, p_target_year: destYear,
+    p_amount: amount, p_notes: notes
+  });
+  return res.data;
+}
+
 // Cierra un mes: calcula el resto y lo pasa como ingreso "Resto del mes pasado"
 // al mes siguiente. No toca gastos, tarjetas, ingresos manuales ni movimientos.
 // Si ya existe un ingreso automático para ese mes destino, lo actualiza (no duplica).
 // Esta es la ÚNICA vía que actualiza un ingreso automático ya existente — se
 // llama solo con confirmación explícita del usuario desde el modal "Cerrar mes".
-async function closeMonthAndCarryOver(month, year) {
+// Si el ingreso fue eliminado manualmente (exclusión), solo se restaura con
+// restore=true (el usuario confirmó la restauración en el modal).
+async function closeMonthAndCarryOver(month, year, { restore = false } = {}) {
   const summary = await calculateMonthLeftover(month, year);
   if (summary.totalLeftover <= 0) return { ...summary, created: false, updated: false, duplicates: false };
 
   const next = getNextMonthYear(month, year);
-  const { existing, duplicates } = await findAutoCarryOverIncome(next.month, next.year, month, year);
+  const excluded = await isCarryOverExcluded(month, year, next.month, next.year);
+  if (excluded) {
+    if (!restore) return { ...summary, nextMonth: next.month, nextYear: next.year, excluded: true, created: false, updated: false, duplicates: false };
+    await carryOverRpc('carryover_clear_exclusion', {
+      p_source_month: month, p_source_year: year, p_target_month: next.month, p_target_year: next.year
+    });
+  }
+
+  let { existing, duplicates } = await findAutoCarryOverIncome(next.month, next.year, month, year);
   const notes = `Generado automáticamente desde cierre de mes ${String(month).padStart(2,'0')}/${year}`;
+
+  if (!existing) {
+    const status = await tryCreateCarryOverIncome(month, year, next.month, next.year, summary.totalLeftover, notes);
+    if (status === 'created') {
+      return { ...summary, nextMonth: next.month, nextYear: next.year, updated: false, created: true, duplicates, restored: excluded };
+    }
+    if (status === 'excluded') {
+      // Otro usuario lo eliminó justo ahora: respetar su decisión.
+      return { ...summary, nextMonth: next.month, nextYear: next.year, excluded: true, created: false, updated: false, duplicates: false };
+    }
+    // 'exists': otro usuario lo creó en paralelo → actualizarlo en vez de duplicar.
+    ({ existing, duplicates } = await findAutoCarryOverIncome(next.month, next.year, month, year));
+  }
 
   if (existing) {
     await dbUpdate('incomes', existing.id, {
       amount: summary.totalLeftover, person: 'Ambos', notes,
       source: 'month_closeover', linked_month: month, linked_year: year
     });
-  } else {
-    await dbInsert('incomes', {
-      description: 'Resto del mes pasado', amount: summary.totalLeftover,
-      person: 'Ambos', income_date: null, notes,
-      source: 'month_closeover', linked_month: month, linked_year: year,
-      month: next.month, year: next.year
-    });
   }
-  return { ...summary, nextMonth: next.month, nextYear: next.year, updated: !!existing, created: !existing, duplicates };
+  return { ...summary, nextMonth: next.month, nextYear: next.year, updated: !!existing, created: false, duplicates, restored: excluded };
 }
 
 // ------------------------------------------------------------
@@ -1380,18 +1448,19 @@ async function autoCarryOverPreviousMonth() {
       // automáticamente — hay que consolidarlos a mano desde Ingresos.
       toast('Hay más de un ingreso "Resto del mes pasado" este mes. Revisar y consolidar en Ingresos.', 'warning');
     } else if (!existing) {
-      // Solo se crea si no existe todavía. Nunca se actualiza un ingreso
-      // automático existente desde acá — eso queda para "Cerrar mes" manual.
-      const summary = await calculateMonthLeftover(prevMonth, prevYear);
-      if (summary.totalLeftover > 0) {
-        await dbInsert('incomes', {
-          description: 'Resto del mes pasado', amount: summary.totalLeftover,
-          person: 'Ambos', income_date: null, notes,
-          source: 'month_closeover', linked_month: prevMonth, linked_year: prevYear,
-          month: APP.currentMonth, year: APP.currentYear
-        });
-        changed = true;
-        toast('Resto del mes pasado creado ✓');
+      // Solo se crea si no existe todavía y el usuario no lo eliminó
+      // manualmente (exclusión persistente en Supabase). Nunca se actualiza un
+      // ingreso automático existente desde acá — eso queda para "Cerrar mes".
+      const excluded = await isCarryOverExcluded(prevMonth, prevYear, APP.currentMonth, APP.currentYear);
+      if (!excluded) {
+        const summary = await calculateMonthLeftover(prevMonth, prevYear);
+        if (summary.totalLeftover > 0) {
+          const status = await tryCreateCarryOverIncome(prevMonth, prevYear, APP.currentMonth, APP.currentYear, summary.totalLeftover, notes);
+          if (status === 'created') {
+            changed = true;
+            toast('Resto del mes pasado creado ✓');
+          }
+        }
       }
     } else {
       // Ya existe: comparar con el mismo helper/tolerancia que usa el badge de
@@ -1430,6 +1499,15 @@ async function openCloseMonthModal() {
   // botón manual es la única vía para actualizarlo — se muestra el monto
   // guardado junto al recalculado para que la comparación sea explícita.
   const { existing, duplicates } = await findAutoCarryOverIncome(next.month, next.year, month, year);
+  // Eliminado manualmente → confirmar acá lo restaura (quita la exclusión).
+  let excluded;
+  try {
+    excluded = await isCarryOverExcluded(month, year, next.month, next.year);
+  } catch (e) {
+    closeModal();
+    toast(`Error verificando exclusiones de arrastre: ${e.message || e.code || e}`, 'error');
+    return;
+  }
 
   if (summary.totalLeftover <= 0) {
     openModal(`
@@ -1492,25 +1570,32 @@ async function openCloseMonthModal() {
     </div>
     ${duplicates ? `<p style="font-size:.8rem;color:var(--warning);margin-bottom:.75rem">⚠️ Hay más de un ingreso "Resto del mes pasado" en ${nextLabel}. Confirmar acá actualiza solo el primero encontrado — revisá y eliminá los duplicados manualmente desde Ingresos.</p>` : ''}
     <p style="font-size:.8rem;color:var(--text-2);margin-bottom:1.25rem">
-      ${existing
+      ${excluded && !existing
+        ? `El ingreso "Resto del mes pasado" de ${nextLabel} fue eliminado manualmente. Al confirmar se volverá a generar por ${fmtARS(summary.totalLeftover)}. Esta acción no borra ni modifica los gastos del mes actual.`
+        : existing
         ? `Ya existe un ingreso "Resto del mes pasado" en ${nextLabel}${amountChanged ? ` por ${fmtARS(existing.amount)}, distinto del recalculado (${fmtARS(summary.totalLeftover)})` : ''}. Esta acción no borra ni modifica los gastos del mes actual, solo actualiza ese ingreso.`
         : `Se creará un ingreso en ${nextLabel} llamado "Resto del mes pasado" por ${fmtARS(summary.totalLeftover)}. Esta acción no borra ni modifica los gastos del mes actual.`}
     </p>
     <div class="form-actions">
       <button class="btn btn--ghost" onclick="closeModal()">Cancelar</button>
-      <button class="btn btn--primary" onclick="confirmCloseMonth(${month},${year})">${existing ? `Actualizar ingreso de ${monthName(next.month)}` : 'Confirmar cierre'}</button>
+      <button class="btn btn--primary" onclick="confirmCloseMonth(${month},${year},${excluded})">${existing ? `Actualizar ingreso de ${monthName(next.month)}` : excluded ? 'Restaurar y confirmar cierre' : 'Confirmar cierre'}</button>
     </div>`);
 }
 
-async function confirmCloseMonth(month, year) {
+async function confirmCloseMonth(month, year, restore = false) {
   try {
-    const result = await closeMonthAndCarryOver(month, year);
+    const result = await closeMonthAndCarryOver(month, year, { restore: !!restore });
     closeModal();
     if (result.totalLeftover <= 0) {
       toast('No hay sobrante para transferir al mes siguiente.', 'info');
       return;
     }
-    toast(`Ingreso "Resto del mes pasado" ${result.updated ? 'actualizado' : 'creado'} en ${monthName(result.nextMonth)} ${result.nextYear} ✓`);
+    if (result.excluded) {
+      toast('El ingreso "Resto del mes pasado" fue eliminado manualmente. Volvé a cerrar el mes para restaurarlo.', 'info');
+      loadCurrentSection();
+      return;
+    }
+    toast(`Ingreso "Resto del mes pasado" ${result.updated ? 'actualizado' : result.restored ? 'restaurado' : 'creado'} en ${monthName(result.nextMonth)} ${result.nextYear} ✓`);
     if (result.duplicates) {
       toast('Quedaban ingresos "Resto del mes pasado" duplicados en ese mes. Revisalos en Ingresos.', 'warning');
     }
@@ -1671,7 +1756,32 @@ async function editIngreso(id) {
 
 async function deleteIngreso(id, desc) {
   confirmAction(`¿Eliminar "${desc}"?`, async () => {
-    await dbDelete('incomes', id);
+    // Fuente de verdad: la fila en la DB (no depender del cache local).
+    let row = (APP.cache.incomes || []).find(r => r.id === id);
+    const { data: dbRow, error: selErr } = await APP.supabase.from('incomes')
+      .select('id, source, description').eq('id', id).eq('household_id', APP.householdId).maybeSingle();
+    if (selErr) {
+      console.error('[deleteIngreso] Error leyendo ingreso:', selErr);
+      toast(`Error al eliminar: ${selErr.message}`, 'error');
+      return;
+    }
+    if (dbRow) row = dbRow;
+    if (row && row.source === 'month_closeover') {
+      // Arrastre automático: borrar + registrar exclusión de forma atómica
+      // (RPC). Si falla, NO se borra por la vía tradicional.
+      setSyncStatus('saving');
+      try {
+        const res = await carryOverRpc('carryover_delete_income', { p_income_id: id });
+        console.info('[deleteIngreso] carryover_delete_income →', res.data);
+        setSyncStatus('saved');
+      } catch (e) {
+        setSyncStatus('error');
+        toast(`Error al eliminar: ${e.message || e.code || e}`, 'error');
+        return;
+      }
+    } else {
+      await dbDelete('incomes', id);
+    }
     toast('Ingreso eliminado', 'info'); renderIngresos();
   });
 }

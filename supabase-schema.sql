@@ -473,6 +473,9 @@ ALTER TABLE incomes ADD COLUMN IF NOT EXISTS source       TEXT;
 ALTER TABLE incomes ADD COLUMN IF NOT EXISTS linked_month SMALLINT;
 ALTER TABLE incomes ADD COLUMN IF NOT EXISTS linked_year  SMALLINT;
 
+-- MIGRACIÓN: Exclusiones de "Resto del mes pasado" eliminado manualmente
+-- -> ver supabase-migration-carryover-exclusions.sql (tabla carryover_exclusions + RPCs)
+
 -- ============================================================
 -- ACTIVAR REALTIME (ejecutar en Supabase Dashboard > Replication)
 -- O agregar tablas en: Settings > API > Realtime
